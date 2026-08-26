@@ -41,7 +41,6 @@
 struct brdx_device {
 	int		brdx_number;
 
-	struct request_queue	*brdx_queue;
 	struct gendisk		*brdx_disk;
 	struct list_head	brdx_list;
 
@@ -86,8 +85,9 @@ static struct page *brdx_lookup_page(struct brdx_device *brdx, sector_t sector)
  * Look up and return a brd's page for a given sector.
  * If one does not exist, allocate an empty page, and insert that. Then
  * return it.
+ * I am thinking to return int from this. 
  */
-static struct page *brdx_insert_page(struct brdx_device *brdx, sector_t sector)
+static int brdx_insert_page(struct brdx_device *brdx, sector_t sector, gfp_t gfp)
 {
 	pgoff_t idx;
 	struct page *page;
@@ -95,20 +95,21 @@ static struct page *brdx_insert_page(struct brdx_device *brdx, sector_t sector)
 
 	page = brdx_lookup_page(brdx, sector);
 	if (page)
-		return page;
+		return 0;
 
 	/*
 	 * Must use NOIO because we don't want to recurse back into the
 	 * block or filesystem layers from page reclaim.
+	 * gfp, sends either GFP_NOIO or GFP_NOWAIT, depending on whether the bio is REQ_NOWAIT or not.
 	 */
-	gfp_flags = GFP_NOIO | __GFP_ZERO | __GFP_HIGHMEM;
+	gfp_flags = gfp | __GFP_ZERO | __GFP_HIGHMEM;
 	page = alloc_page(gfp_flags);
 	if (!page)
-		return NULL;
+		return -ENOMEM;
 
-	if (radix_tree_preload(GFP_NOIO)) {
+	if (radix_tree_maybe_preload(gfp)) {
 		__free_page(page);
-		return NULL;
+		return -ENOMEM;
 	}
 
 	spin_lock(&brdx->brdx_lock);
@@ -124,7 +125,7 @@ static struct page *brdx_insert_page(struct brdx_device *brdx, sector_t sector)
 
 	radix_tree_preload_end();
 
-	return page;
+	return 0;
 }
 
 /*
@@ -173,17 +174,24 @@ static void brdx_free_pages(struct brdx_device *brdx)
 /*
  * copy_to_brdx_setup must be called before copy_to_brd. It may sleep.
  */
-static int copy_to_brdx_setup(struct brdx_device *brdx, sector_t sector, size_t n)
+static int copy_to_brdx_setup(struct brdx_device *brdx, sector_t sector, size_t n, gfp_t gfp_flags)
 {
+	// offset is the byte offset within the page for the given sector
 	unsigned int offset = (sector & (PAGE_SECTORS-1)) << SECTOR_SHIFT;
 	size_t copy;
 
+	// copy is the number of bytes to copy in this page, which is the minimum of n and the remaining bytes in the page
 	copy = min_t(size_t, n, PAGE_SIZE - offset);
-	if (!brdx_insert_page(brdx, sector))
+	if (brdx_insert_page(brdx, sector, gfp_flags))
 		return -ENOSPC;
+
+	
+	// If there are more bytes to copy than can fit in the current page, we need to insert the next page as well
+	// This is done by incrementing the sector by the number of bytes copied (in sectors) and calling brdx_insert_page again
+	// Note that this only works for 4K pages, it wont work for larger pages, but the brdx driver only supports 4K pages anyway
 	if (copy < n) {
 		sector += copy >> SECTOR_SHIFT;
-		if (!brdx_insert_page(brdx, sector))
+		if (brdx_insert_page(brdx, sector, gfp_flags))
 			return -ENOSPC;
 	}
 	return 0;
@@ -191,6 +199,7 @@ static int copy_to_brdx_setup(struct brdx_device *brdx, sector_t sector, size_t 
 
 /*
  * Copy n bytes from src to the brdx starting at sector. Does not sleep.
+   Why does this function not sleep? Because it is called from the process context, and it is not allowed to sleep in the process context. 
  */
 static void copy_to_brd(struct brdx_device *brdx, const void *src,
 			sector_t sector, size_t n)
@@ -204,9 +213,9 @@ static void copy_to_brd(struct brdx_device *brdx, const void *src,
 	page = brdx_lookup_page(brdx, sector);
 	BUG_ON(!page);
 
-	dst = kmap_atomic(page);
+	dst = kmap_local_page(page);
 	memcpy(dst + offset, src, copy);
-	kunmap_atomic(dst);
+	kunmap_local(dst);
 
 	if (copy < n) {
 		src += copy;
@@ -215,9 +224,9 @@ static void copy_to_brd(struct brdx_device *brdx, const void *src,
 		page = brdx_lookup_page(brdx, sector);
 		BUG_ON(!page);
 
-		dst = kmap_atomic(page);
+		dst = kmap_local_page(page);
 		memcpy(dst, src, copy);
-		kunmap_atomic(dst);
+		kunmap_local(dst);
 	}
 }
 
@@ -235,9 +244,9 @@ static void copy_from_brd(void *dst, struct brdx_device *brdx,
 	copy = min_t(size_t, n, PAGE_SIZE - offset);
 	page = brdx_lookup_page(brdx, sector);
 	if (page) {
-		src = kmap_atomic(page);
+		src = kmap_local_page(page);
 		memcpy(dst, src + offset, copy);
-		kunmap_atomic(src);
+		kunmap_local(src);
 	} else
 		memset(dst, 0, copy);
 
@@ -247,9 +256,9 @@ static void copy_from_brd(void *dst, struct brdx_device *brdx,
 		copy = n - copy;
 		page = brdx_lookup_page(brdx, sector);
 		if (page) {
-			src = kmap_atomic(page);
+			src = kmap_local_page(page);
 			memcpy(dst, src, copy);
-			kunmap_atomic(src);
+			kunmap_local(src);
 		} else
 			memset(dst, 0, copy);
 	}
@@ -259,41 +268,87 @@ static void copy_from_brd(void *dst, struct brdx_device *brdx,
  * Process a single bvec of a bio.
  */
 static int brdx_do_bvec(struct brdx_device *brdx, struct page *page,
-			unsigned int len, unsigned int off, unsigned int op,
+			unsigned int len, unsigned int off, blk_opf_t opf,
 			sector_t sector)
 {
 	void *mem;
 	int err = 0;
 
-	if (op_is_write(op)) {
-		err = copy_to_brdx_setup(brdx, sector, len);
+	/*
+	This is the device write path. 
+	It checks if the operation is a write operation using the op_is_write() function. 
+	If it is a write operation, it calls the copy_to_brdx_setup() function to prepare for writing data to the brdx device. 
+	If this setup fails (returns a non-zero error code), it jumps to the out label to handle the error.
+	*/
+	if (op_is_write(opf)) {
+
+		/*
+		 * Must use NOIO because we don't want to recurse back into the
+		 * block or filesystem layers from page reclaim.
+		 */
+		gfp_t gfp = opf & REQ_NOWAIT ? GFP_NOWAIT : GFP_NOIO;
+
+		err = copy_to_brdx_setup(brdx, sector, len, gfp);
 		if (err)
 			goto out;
 	}
 
-	mem = kmap_atomic(page);
-	if (!op_is_write(op)) {
+	/*
+		Here we are mapping the page into kernel address space using kmap_local_page().
+		Note that the kmap_local_page() function is used for high memory pages, which are not permanently mapped into the kernel's address space.
+		But this page is not a high memory page, so we can use kmap_local_page() to get a temporary mapping of the page.
+		
+		kmap_local_page() also:
+
+		disables page faults while the mapping exists;
+		disables preemption, or migration on PREEMPT_RT;
+		allows use from atomic contexts;
+		must be paired with kunmap_local().
+		Do we require preemption to be disabled here? 
+		I think not, because we are in a process context, and we are not in an interrupt handler.
+
+		Do we require page faults to be disabled here?
+		I think not, because we are in a process context, and we are not in an interrupt handler. 
+		so we can allow page faults to occur.
+	*/
+	mem = kmap_local_page(page);
+	if (!op_is_write(opf)) {
 		copy_from_brd(mem + off, brdx, sector, len);
+		/*
+			We have written to the page, so we need to flush the dcache for this page to ensure that the CPU sees the updated data. 
+		*/
 		flush_dcache_page(page);
 	} else {
+		/*
+			The flush_dcache_page() function synchronizes the CPU data cache with the page’s memory contents, 
+			especially on architectures where the same page can be accessed through different virtual mappings.
+
+			Do i require to flush the dcache here?
+		*/
 		flush_dcache_page(page);
 		copy_to_brd(brdx, mem + off, sector, len);
 	}
-	kunmap_atomic(mem);
+	kunmap_local(mem);
 
 out:
 	return err;
 }
 
-static blk_qc_t brdx_make_request(struct request_queue *q, struct bio *bio)
+
+static void brdx_submit_bio(struct bio *bio)
 {
-	struct brdx_device *brdx = bio->bi_disk->private_data;
+	struct brdx_device *brdx = bio->bi_bdev->bd_disk->private_data;
+	sector_t sector = bio->bi_iter.bi_sector;
+
+
 	struct bio_vec bvec;
-	sector_t sector;
 	struct bvec_iter iter;
 
-	sector = bio->bi_iter.bi_sector;
-	if (bio_end_sector(bio) > get_capacity(bio->bi_disk))
+	/*
+		It checks if the end sector of the bio is greater than the capacity of the disk. 
+		If it is, it calls bio_io_error(bio) to indicate an I/O error and returns.
+	*/
+	if (bio_end_sector(bio) > get_capacity(bio->bi_bdev->bd_disk))
 		goto io_error;
 
 	bio_for_each_segment(bvec, bio, iter) {
@@ -308,27 +363,27 @@ static blk_qc_t brdx_make_request(struct request_queue *q, struct bio *bio)
 	}
 
 	bio_endio(bio);
-	return BLK_QC_T_NONE;
+	return;
 io_error:
 	bio_io_error(bio);
-	return BLK_QC_T_NONE;
 }
 
 static int brdx_rw_page(struct block_device *bdev, sector_t sector,
-		       struct page *page, unsigned int op)
+		       struct page *page, blk_opf_t opf)
 {
 	struct brdx_device *brdx = bdev->bd_disk->private_data;
 	int err;
 
 	if (PageTransHuge(page))
 		return -ENOTSUPP;
-	err = brdx_do_bvec(brdx, page, PAGE_SIZE, 0, op, sector);
-	page_endio(page, op_is_write(op), err);
+	err = brdx_do_bvec(brdx, page, PAGE_SIZE, 0, opf, sector);
+	page_endio(page, op_is_write(opf), err);
 	return err;
 }
 
 static const struct block_device_operations brdx_fops = {
 	.owner =		THIS_MODULE,
+	.submit_bio =		brdx_submit_bio,
 	.rw_page =		brdx_rw_page,
 };
 
@@ -507,7 +562,7 @@ static inline void brdx_check_and_reset_par(void)
 
 static int __init brdx_init(void)
 {
-	struct brdx_device *brdx, *next;
+	struct brdx_device *brdx;
 	int i;
 
 	/*
@@ -525,10 +580,14 @@ static int __init brdx_init(void)
 	 *	dynamically.
 	 */
 
-	if (register_blkdev(RAMDISKX_MAJOR, "ramdiskx"))
-		return -EIO;
-
 	brdx_check_and_reset_par();
+
+	if (__register_blkdev(RAMDISK_MAJOR, "ramdisk", brdx_probe)) {
+		err = -EIO;
+		goto out_free;
+	}
+
+	
 
 	for (i = 0; i < rd_nr; i++) {
 		brdx = brdx_alloc(i);

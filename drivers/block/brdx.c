@@ -41,6 +41,7 @@
 struct brdx_device {
 	int		brdx_number;
 
+	struct request_queue	*brdx_queue;
 	struct gendisk		*brdx_disk;
 	struct list_head	brdx_list;
 
@@ -71,12 +72,12 @@ static struct page *brdx_lookup_page(struct brdx_device *brdx, sector_t sector)
 	 * safe here (we don't have total exclusion from radix tree updates
 	 * here, only deletes).
 	 */
-	rcu_read_lock(); // I will definitely read about what does the rcu_read_lock() function do, but I am not sure what it does yet
+	rcu_read_lock();
 	idx = sector >> PAGE_SECTORS_SHIFT; /* sector to page index */
 	page = radix_tree_lookup(&brdx->brdx_pages, idx);
 	rcu_read_unlock();
 
-	BUG_ON(page && page->index != idx); // I am not sure what this does
+	BUG_ON(page && page->index != idx);
 
 	return page;
 }
@@ -100,7 +101,7 @@ static struct page *brdx_insert_page(struct brdx_device *brdx, sector_t sector)
 	 * Must use NOIO because we don't want to recurse back into the
 	 * block or filesystem layers from page reclaim.
 	 */
-	gfp_flags = GFP_NOIO | __GFP_ZERO | __GFP_HIGHMEM; // Go through about the flags later
+	gfp_flags = GFP_NOIO | __GFP_ZERO | __GFP_HIGHMEM;
 	page = alloc_page(gfp_flags);
 	if (!page)
 		return NULL;
@@ -284,7 +285,6 @@ out:
 	return err;
 }
 
-
 static blk_qc_t brdx_make_request(struct request_queue *q, struct bio *bio)
 {
 	struct brdx_device *brdx = bio->bi_disk->private_data;
@@ -314,12 +314,6 @@ io_error:
 	return BLK_QC_T_NONE;
 }
 
-static void brdx_submit_bio(struct bio *bio)
-{
-	struct brdx_device *brdx = bio->bi_bdev->bd_disk->private_data;
-	brdx_make_request(brdx->brdx_queue, bio);
-}
-
 static int brdx_rw_page(struct block_device *bdev, sector_t sector,
 		       struct page *page, unsigned int op)
 {
@@ -335,7 +329,6 @@ static int brdx_rw_page(struct block_device *bdev, sector_t sector,
 
 static const struct block_device_operations brdx_fops = {
 	.owner =		THIS_MODULE,
-	.submit_bio =		brdx_submit_bio,
 	.rw_page =		brdx_rw_page,
 };
 
@@ -380,32 +373,19 @@ static struct brdx_device *brdx_alloc(int i)
 	struct brdx_device *brdx;
 	struct gendisk *disk;
 
-	brdx = kzalloc(sizeof(*brdx), GFP_KERNEL); // Read about the kzalloc function, who manages kernel's virtual memory ? 
+	brdx = kzalloc(sizeof(*brdx), GFP_KERNEL);
 	if (!brdx)
 		goto out;
 	brdx->brdx_number		= i;
 	spin_lock_init(&brdx->brdx_lock);
-	INIT_RADIX_TREE(&brdx->brdx_pages, GFP_ATOMIC); // Again , check about the GFP_ATOMIC flag, and the radix tree data structure, and how it works in the kernel
+	INIT_RADIX_TREE(&brdx->brdx_pages, GFP_ATOMIC);
 
-
-
-	
-
-
-
-	disk = brdx->brdx_disk = blk_alloc_disk(NUMA_NO_NODE);
-	if (!disk)
+	brdx->brdx_queue = blk_alloc_queue(GFP_KERNEL);
+	if (!brdx->brdx_queue)
 		goto out_free_dev;
 
-	disk->major		= RAMDISKX_MAJOR;
-	disk->first_minor	= i * max_part;
-	disk->minors		= max_part;
-	disk->fops		= &brdx_fops;
-	disk->private_data	= brdx;
-	sprintf(disk->disk_name, "ram%d", i);
-	set_capacity(disk, rd_size * 2);
-
-	blk_queue_max_hw_sectors(disk->queue, 1024);
+	blk_queue_make_request(brdx->brdx_queue, brdx_make_request);
+	blk_queue_max_hw_sectors(brdx->brdx_queue, 1024);
 
 	/* This is so fdisk will align partitions on 4k, because of
 	 * direct_access API needing 4k alignment, returning a PFN
@@ -413,15 +393,27 @@ static struct brdx_device *brdx_alloc(int i)
 	 *  otherwise fdisk will align on 1M. Regardless this call
 	 *  is harmless)
 	 */
-	blk_queue_physical_block_size(disk->queue, PAGE_SIZE);
+	blk_queue_physical_block_size(brdx->brdx_queue, PAGE_SIZE);
+	disk = brdx->brdx_disk = alloc_disk(max_part);
+	if (!disk)
+		goto out_free_queue;
+	disk->major		= RAMDISKX_MAJOR;
+	disk->first_minor	= i * max_part;
+	disk->fops		= &brdx_fops;
+	disk->private_data	= brdx;
+	disk->flags		= GENHD_FL_EXT_DEVT;
+	sprintf(disk->disk_name, "ram%d", i);
+	set_capacity(disk, rd_size * 2);
+	brdx->brdx_queue->backing_dev_info->capabilities |= BDI_CAP_SYNCHRONOUS_IO;
 
 	/* Tell the block layer that this is not a rotational device */
-	blk_queue_flag_set(QUEUE_FLAG_NONROT, disk->queue);
-	blk_queue_flag_clear(QUEUE_FLAG_ADD_RANDOM, disk->queue);
-	blk_queue_flag_set(QUEUE_FLAG_NOWAIT, disk->queue);
+	blk_queue_flag_set(QUEUE_FLAG_NONROT, brdx->brdx_queue);
+	blk_queue_flag_clear(QUEUE_FLAG_ADD_RANDOM, brdx->brdx_queue);
 
 	return brdx;
 
+out_free_queue:
+	blk_cleanup_queue(brdx->brdx_queue);
 out_free_dev:
 	kfree(brdx);
 out:
@@ -430,8 +422,8 @@ out:
 
 static void brdx_free(struct brdx_device *brdx)
 {
-	del_gendisk(brdx->brdx_disk);
 	put_disk(brdx->brdx_disk);
+	blk_cleanup_queue(brdx->brdx_queue);
 	brdx_free_pages(brdx);
 	kfree(brdx);
 }

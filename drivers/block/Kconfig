@@ -285,6 +285,35 @@ config BLK_DEV_RAM_SIZE
 	  The default value is 4096 kilobytes. Only change this if you know
 	  what you are doing.
 
+config BLK_DEV_RAMX
+	tristate "RAMX block device support"
+	help
+	  Saying Y here will allow you to use a portion of your RAM memory as
+	  a block device, so that you can make file systems on it, read and
+	  write to it and do all the other things that you can do with normal
+	  block devices.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called brdx.
+
+	  This driver is intended for training and experimentation.
+
+config BLK_DEV_RAMX_COUNT
+	int "Default number of RAMX disks"
+	default "16"
+	depends on BLK_DEV_RAMX
+	help
+	  The default value is 16 RAMX disks. Change this if you know what you
+	  are doing.
+
+config BLK_DEV_RAMX_SIZE
+	int "Default RAMX disk size (kbytes)"
+	depends on BLK_DEV_RAMX
+	default "4096"
+	help
+	  The default value is 4096 kilobytes. Only change this if you know
+	  what you are doing.
+
 config CDROM_PKTCDVD
 	tristate "Packet writing on CD/DVD media (DEPRECATED)"
 	depends on !UML

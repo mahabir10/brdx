@@ -24,6 +24,7 @@
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/backing-dev.h>
+#include <linux/pagemap.h>
 
 #include <linux/uaccess.h>
 
@@ -356,7 +357,7 @@ static void brdx_submit_bio(struct bio *bio)
 		int err;
 
 		err = brdx_do_bvec(brdx, bvec.bv_page, len, bvec.bv_offset,
-				  bio_op(bio), sector);
+				  bio->bi_opf, sector);
 		if (err)
 			goto io_error;
 
@@ -372,7 +373,7 @@ io_error:
 }
 
 static int brdx_rw_page(struct block_device *bdev, sector_t sector,
-		       struct page *page, blk_opf_t opf)
+		       struct page *page, enum req_op opf)
 {
 	struct brdx_device *brdx = bdev->bd_disk->private_data;
 	int err;
@@ -393,11 +394,11 @@ static const struct block_device_operations brdx_fops = {
 /*
  * And now the modules code and kernel interface.
  */
-static int rd_nr = CONFIG_BLK_DEV_RAM_COUNT;
+static int rd_nr = CONFIG_BLK_DEV_RAMX_COUNT;
 module_param(rd_nr, int, 0444);
 MODULE_PARM_DESC(rd_nr, "Maximum number of brdx devices");
 
-unsigned long rd_size = CONFIG_BLK_DEV_RAM_SIZE;
+unsigned long rd_size = CONFIG_BLK_DEV_RAMX_SIZE;
 module_param(rd_size, ulong, 0444);
 MODULE_PARM_DESC(rd_size, "Size of each RAM disk in kbytes.");
 
@@ -425,6 +426,14 @@ __setup("ramdisk_size=", ramdisk_size);
  */
 static LIST_HEAD(brdx_devices);
 static DEFINE_MUTEX(brdx_devices_mutex);
+
+static void brdx_free_device(struct brdx_device *brdx)
+{
+	mutex_lock(&brdx_devices_mutex);
+	list_del(&brdx->brdx_list);
+	mutex_unlock(&brdx_devices_mutex);
+	kfree(brdx);
+}
 
 static void brdx_cleanup(void)
 {
@@ -476,8 +485,15 @@ static struct brdx_device *brdx_alloc(int i)
 	blk_queue_flag_clear(QUEUE_FLAG_ADD_RANDOM, disk->queue);
 	blk_queue_flag_set(QUEUE_FLAG_NOWAIT, disk->queue);
 
+	int err = add_disk(disk);
+	if (err)
+		goto out_cleanup_disk;
+
 	return brdx;
 
+
+out_cleanup_disk:
+	put_disk(disk);
 out_free_dev:
  	// We are freeing the brdx, but what about the fields inside the brdx?
 	// Inside the brdx, we have a gendisk pointer, a list_head, a spinlock, and a radix_tree_root. 
@@ -555,13 +571,14 @@ static int __init brdx_init(void)
 	struct brdx_device *brdx;
 	int i;
 	int err;
+	bool registered = false;
 
 	/*
 	 * brdx module now has a feature to instantiate underlying device
 	 * structure on-demand, provided that there is an access dev node.
 	 *
 	 * (1) if rd_nr is specified, create that many upfront. else
-	 *     it defaults to CONFIG_BLK_DEV_RAM_COUNT
+	 *     it defaults to CONFIG_BLK_DEV_RAMX_COUNT
 	 * (2) User can further extend brdx devices by create dev node themselves
 	 *     and have kernel automatically instantiate actual device
 	 *     on-demand. Example:
@@ -573,10 +590,11 @@ static int __init brdx_init(void)
 
 	brdx_check_and_reset_par();
 
-	if (__register_blkdev(RAMDISK_MAJOR, "ramdisk", brdx_probe)) {
+	if (__register_blkdev(RAMDISKX_MAJOR , "ramdiskx", brdx_probe)) {
 		err = -EIO;
 		goto out_free;
 	}
+	registered = true;
 
 	
 
@@ -594,6 +612,8 @@ static int __init brdx_init(void)
 
 out_free:
 	brdx_cleanup();
+	if (registered)
+		unregister_blkdev(RAMDISKX_MAJOR, "ramdiskx");
 
 	pr_info("brd: module NOT loaded !!!\n");
 	return err;
@@ -608,4 +628,3 @@ static void __exit brdx_exit(void)
 
 module_init(brdx_init);
 module_exit(brdx_exit);
-

@@ -32,6 +32,14 @@
 #define PAGE_SECTORS		(1 << PAGE_SECTORS_SHIFT)
 #define RAMDISKX_MAJOR (99)
 
+#ifndef CONFIG_BLK_DEV_RAMX_COUNT
+#define CONFIG_BLK_DEV_RAMX_COUNT 16
+#endif
+
+#ifndef CONFIG_BLK_DEV_RAMX_SIZE
+#define CONFIG_BLK_DEV_RAMX_SIZE 4096
+#endif
+
 /*
  * Each block ramdisk device has a radix_tree brdx_pages of pages that stores
  * the pages containing the block device's contents. A brd page's ->index is
@@ -451,6 +459,7 @@ static struct brdx_device *brdx_alloc(int i)
 {
 	struct brdx_device *brdx;
 	struct gendisk *disk;
+	int err;
 
 	brdx = kzalloc(sizeof(*brdx), GFP_KERNEL);
 	if (!brdx)
@@ -485,7 +494,7 @@ static struct brdx_device *brdx_alloc(int i)
 	blk_queue_flag_clear(QUEUE_FLAG_ADD_RANDOM, disk->queue);
 	blk_queue_flag_set(QUEUE_FLAG_NOWAIT, disk->queue);
 
-	int err = add_disk(disk);
+	err = add_disk(disk);
 	if (err)
 		goto out_cleanup_disk;
 

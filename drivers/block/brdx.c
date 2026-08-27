@@ -241,7 +241,7 @@ static void copy_from_brd(void *dst, struct brdx_device *brdx,
 	unsigned int offset = (sector & (PAGE_SECTORS-1)) << SECTOR_SHIFT;
 	size_t copy;
 
-	copy = min_t(size_t, n, PAGE_SIZE - offset);
+	copy = min_t(size_t, n, PAGE_SIZE - offset); // PAGE_SIZE-offset is the number of bytes remaining in the page after the offset
 	page = brdx_lookup_page(brdx, sector);
 	if (page) {
 		src = kmap_local_page(page);
@@ -359,6 +359,9 @@ static void brdx_submit_bio(struct bio *bio)
 				  bio_op(bio), sector);
 		if (err)
 			goto io_error;
+
+		// We can increment the sector by the number of sectors processed in this bvec.
+		// Note that the len is sector-aligned, so we can safely shift it by SECTOR_SHIFT to get the number of sectors.
 		sector += len >> SECTOR_SHIFT;
 	}
 
@@ -423,6 +426,18 @@ __setup("ramdisk_size=", ramdisk_size);
 static LIST_HEAD(brdx_devices);
 static DEFINE_MUTEX(brdx_devices_mutex);
 
+static void brdx_cleanup(void)
+{
+	struct brdx_device *brdx, *next;
+
+	list_for_each_entry_safe(brdx, next, &brdx_devices, brdx_list) {
+		del_gendisk(brdx->brdx_disk);
+		put_disk(brdx->brdx_disk);
+		brdx_free_pages(brdx);
+		brdx_free_device(brdx);
+	}
+}
+
 static struct brdx_device *brdx_alloc(int i)
 {
 	struct brdx_device *brdx;
@@ -435,12 +450,18 @@ static struct brdx_device *brdx_alloc(int i)
 	spin_lock_init(&brdx->brdx_lock);
 	INIT_RADIX_TREE(&brdx->brdx_pages, GFP_ATOMIC);
 
-	brdx->brdx_queue = blk_alloc_queue(GFP_KERNEL);
-	if (!brdx->brdx_queue)
+	disk = brdx->brdx_disk = blk_alloc_disk(NUMA_NO_NODE);
+
+	if (!disk)
 		goto out_free_dev;
 
-	blk_queue_make_request(brdx->brdx_queue, brdx_make_request);
-	blk_queue_max_hw_sectors(brdx->brdx_queue, 1024);
+	disk->major		= RAMDISKX_MAJOR;
+	disk->first_minor	= i * max_part;
+	disk->minors		= max_part;
+	disk->fops		= &brdx_fops;
+	disk->private_data	= brdx;
+	sprintf(disk->disk_name, "sri_ram%d", i);
+	set_capacity(disk, rd_size * 2);
 
 	/* This is so fdisk will align partitions on 4k, because of
 	 * direct_access API needing 4k alignment, returning a PFN
@@ -448,39 +469,23 @@ static struct brdx_device *brdx_alloc(int i)
 	 *  otherwise fdisk will align on 1M. Regardless this call
 	 *  is harmless)
 	 */
-	blk_queue_physical_block_size(brdx->brdx_queue, PAGE_SIZE);
-	disk = brdx->brdx_disk = alloc_disk(max_part);
-	if (!disk)
-		goto out_free_queue;
-	disk->major		= RAMDISKX_MAJOR;
-	disk->first_minor	= i * max_part;
-	disk->fops		= &brdx_fops;
-	disk->private_data	= brdx;
-	disk->flags		= GENHD_FL_EXT_DEVT;
-	sprintf(disk->disk_name, "ram%d", i);
-	set_capacity(disk, rd_size * 2);
-	brdx->brdx_queue->backing_dev_info->capabilities |= BDI_CAP_SYNCHRONOUS_IO;
+	blk_queue_physical_block_size(disk->queue, PAGE_SIZE);
 
 	/* Tell the block layer that this is not a rotational device */
-	blk_queue_flag_set(QUEUE_FLAG_NONROT, brdx->brdx_queue);
-	blk_queue_flag_clear(QUEUE_FLAG_ADD_RANDOM, brdx->brdx_queue);
+	blk_queue_flag_set(QUEUE_FLAG_NONROT, disk->queue);
+	blk_queue_flag_clear(QUEUE_FLAG_ADD_RANDOM, disk->queue);
+	blk_queue_flag_set(QUEUE_FLAG_NOWAIT, disk->queue);
 
 	return brdx;
 
-out_free_queue:
-	blk_cleanup_queue(brdx->brdx_queue);
 out_free_dev:
+ 	// We are freeing the brdx, but what about the fields inside the brdx?
+	// Inside the brdx, we have a gendisk pointer, a list_head, a spinlock, and a radix_tree_root. 
+	// The list_head is not allocated, so we don't need to free it. The spinlock is not allocated,
+	// so we don't need to free it. The radix_tree_root is not allocated, so we don't need to free it.
 	kfree(brdx);
 out:
 	return NULL;
-}
-
-static void brdx_free(struct brdx_device *brdx)
-{
-	put_disk(brdx->brdx_disk);
-	blk_cleanup_queue(brdx->brdx_queue);
-	brdx_free_pages(brdx);
-	kfree(brdx);
 }
 
 static struct brdx_device *brdx_init_one(int i, bool *new)
@@ -495,8 +500,6 @@ static struct brdx_device *brdx_init_one(int i, bool *new)
 
 	brdx = brdx_alloc(i);
 	if (brdx) {
-		brdx->brdx_disk->queue = brdx->brdx_queue;
-		add_disk(brdx->brdx_disk);
 		list_add_tail(&brdx->brdx_list, &brdx_devices);
 	}
 	*new = true;
@@ -504,28 +507,15 @@ out:
 	return brdx;
 }
 
-static void brdx_del_one(struct brdx_device *brdx)
-{
-	list_del(&brdx->brdx_list);
-	del_gendisk(brdx->brdx_disk);
-	brdx_free(brdx);
-}
-
-static struct kobject *brdx_probe(dev_t dev, int *part, void *data)
+static void brdx_probe(dev_t dev)
 {
 	struct brdx_device *brdx;
-	struct kobject *kobj;
 	bool new;
 
 	mutex_lock(&brdx_devices_mutex);
 	brdx = brdx_init_one(MINOR(dev) / max_part, &new);
-	kobj = brdx ? get_disk_and_module(brdx->brdx_disk) : NULL;
 	mutex_unlock(&brdx_devices_mutex);
 
-	if (new)
-		*part = 0;
-
-	return kobj;
 }
 
 static inline void brdx_check_and_reset_par(void)
@@ -564,6 +554,7 @@ static int __init brdx_init(void)
 {
 	struct brdx_device *brdx;
 	int i;
+	int err;
 
 	/*
 	 * brdx module now has a feature to instantiate underlying device
@@ -591,49 +582,27 @@ static int __init brdx_init(void)
 
 	for (i = 0; i < rd_nr; i++) {
 		brdx = brdx_alloc(i);
-		if (!brdx)
+		if (!brdx) {
+			err = -ENOMEM;
 			goto out_free;
+		}
 		list_add_tail(&brdx->brdx_list, &brdx_devices);
 	}
-
-	/* point of no return */
-
-	list_for_each_entry(brdx, &brdx_devices, brdx_list) {
-		/*
-		 * associate with queue just before adding disk for
-		 * avoiding to mess up failure path
-		 */
-		brdx->brdx_disk->queue = brdx->brdx_queue;
-		add_disk(brdx->brdx_disk);
-	}
-
-	blk_register_region(MKDEV(RAMDISKX_MAJOR, 0), 1UL << MINORBITS,
-				  THIS_MODULE, brdx_probe, NULL, NULL);
 
 	pr_info("brd: module loaded\n");
 	return 0;
 
 out_free:
-	list_for_each_entry_safe(brdx, next, &brdx_devices, brdx_list) {
-		list_del(&brdx->brdx_list);
-		brdx_free(brdx);
-	}
-	unregister_blkdev(RAMDISKX_MAJOR, "ramdiskx");
+	brdx_cleanup();
 
 	pr_info("brd: module NOT loaded !!!\n");
-	return -ENOMEM;
+	return err;
 }
 
 static void __exit brdx_exit(void)
 {
-	struct brdx_device *brdx, *next;
-
-	list_for_each_entry_safe(brdx, next, &brdx_devices, brdx_list)
-		brdx_del_one(brdx);
-
-	blk_unregister_region(MKDEV(RAMDISKX_MAJOR, 0), 1UL << MINORBITS);
 	unregister_blkdev(RAMDISKX_MAJOR, "ramdiskx");
-
+	brdx_cleanup();
 	pr_info("brd: module unloaded\n");
 }
 
